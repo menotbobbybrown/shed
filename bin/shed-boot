@@ -1,0 +1,196 @@
+#!/bin/sh
+# Configure Shed to start automatically on a headless Mac Mini (pre-login LaunchDaemon or auto-login + lock).
+# Usage:
+#   ./bin/shed-boot status          Check headless readiness (FileVault, permanent URL, power, daemons)
+#   sudo ./bin/shed-boot install    Install pre-login LaunchDaemons (headless mode) + enable power-loss autorestart
+#   sudo ./bin/shed-boot uninstall  Remove LaunchDaemons and restore user LaunchAgents
+#   ./bin/shed-boot auto-lock       Install a LaunchAgent that locks the screen 3s after GUI login (for Auto-Login mode)
+#   ./bin/shed-boot no-auto-lock    Remove the auto-lock LaunchAgent
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+APP_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+TARGET_USER="${SUDO_USER:-$(id -un)}"
+TARGET_UID="$(id -u "$TARGET_USER")"
+TARGET_HOME="$(eval echo "~$TARGET_USER")"
+NODE_BIN="$(command -v node || echo /opt/homebrew/bin/node)"
+DATA_DIR="$APP_DIR/.jev-data"
+
+SERVER_DAEMON="/Library/LaunchDaemons/dev.shed.server.plist"
+TUNNEL_DAEMON="/Library/LaunchDaemons/dev.shed.tunnel.plist"
+USER_SERVER_AGENT="$TARGET_HOME/Library/LaunchAgents/com.local.jev-task-plane.plist"
+USER_TUNNEL_AGENT="$TARGET_HOME/Library/LaunchAgents/com.local.jev-task-plane-tunnel.plist"
+LOCK_AGENT="$TARGET_HOME/Library/LaunchAgents/dev.shed.lock-screen.plist"
+
+need_root() {
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "Run with sudo: sudo $0 $*" >&2
+    exit 1
+  fi
+}
+
+cmd_status() {
+  echo "=== Shed Headless Mac Mini Readiness ==="
+  echo "App dir:      $APP_DIR"
+  echo "User:         $TARGET_USER (uid $TARGET_UID)"
+  echo "FileVault:    $(fdesetup status 2>/dev/null || echo unknown)"
+  AUTOLOGIN="$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true)"
+  echo "Auto-login:   ${AUTOLOGIN:-off}"
+  AUTORESTART="$(pmset -g 2>/dev/null | awk '/^\s*autorestart\s/ {print $2}' | head -n 1)"
+  SLEEP_VAL="$(pmset -g 2>/dev/null | awk '/^\s*sleep\s/ {print $2}' | head -n 1)"
+  echo "Power:        sleep=${SLEEP_VAL:-?}  autorestart=${AUTORESTART:-?}"
+  if [ -f "$DATA_DIR/remote-status.json" ]; then
+    "$NODE_BIN" -e '
+      const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      console.log(`Remote URL:   ${s.url || "(offline)"} [${s.mode}, ${s.permanent ? "PERMANENT" : "TEMPORARY"}]`);
+    ' "$DATA_DIR/remote-status.json" 2>/dev/null || true
+  else
+    echo "Remote URL:   (not running)"
+  fi
+  if [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
+    TS_STATE="$(/Applications/Tailscale.app/Contents/MacOS/Tailscale status --json 2>/dev/null | "$NODE_BIN" -e '
+      try { const d = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log(`${d.BackendState} (${(d.Self?.DNSName || "no DNS").replace(/\.$/, "")})`); }
+      catch { console.log("installed, not signed in"); }
+    ')"
+    echo "Tailscale:    $TS_STATE"
+  elif command -v tailscale >/dev/null 2>&1; then
+    echo "Tailscale:    installed ($(command -v tailscale))"
+  else
+    echo "Tailscale:    not installed"
+  fi
+  echo "Boot daemons: server=$([ -f "$SERVER_DAEMON" ] && echo installed || echo none)  tunnel=$([ -f "$TUNNEL_DAEMON" ] && echo installed || echo none)"
+  echo "User agents:  server=$([ -f "$USER_SERVER_AGENT" ] && echo installed || echo none)  tunnel=$([ -f "$USER_TUNNEL_AGENT" ] && echo installed || echo none)"
+  echo "Auto-lock:    $([ -f "$LOCK_AGENT" ] && echo enabled || echo off)"
+}
+
+cmd_install() {
+  need_root install
+
+  # Stop & disable user LaunchAgents so they never collide on port 4378 after login
+  launchctl bootout "gui/$TARGET_UID" "$USER_SERVER_AGENT" 2>/dev/null || true
+  launchctl bootout "gui/$TARGET_UID" "$USER_TUNNEL_AGENT" 2>/dev/null || true
+  [ -f "$USER_SERVER_AGENT" ] && mv "$USER_SERVER_AGENT" "$USER_SERVER_AGENT.disabled"
+  [ -f "$USER_TUNNEL_AGENT" ] && mv "$USER_TUNNEL_AGENT" "$USER_TUNNEL_AGENT.disabled"
+
+  # Unload previous system daemons if reinstalling
+  launchctl bootout system "$SERVER_DAEMON" 2>/dev/null || true
+  launchctl bootout system "$TUNNEL_DAEMON" 2>/dev/null || true
+
+  cat > "$SERVER_DAEMON" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.shed.server</string>
+  <key>UserName</key><string>$TARGET_USER</string>
+  <key>WorkingDirectory</key><string>$APP_DIR</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$NODE_BIN</string>
+    <string>$APP_DIR/server/index.js</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>$TARGET_HOME</string>
+    <key>PATH</key><string>$TARGET_HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>LAYA_HEADLESS_CLAUDE</key><string>1</string>
+    <key>LAYA_HEADLESS_CODEX</key><string>1</string>
+    <key>LAYA_HEADLESS_ANTIGRAVITY</key><string>1</string>
+    <key>SHED_TERMINAL_WORKER</key><string>0</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$DATA_DIR/server.log</string>
+  <key>StandardErrorPath</key><string>$DATA_DIR/server.err.log</string>
+</dict>
+</plist>
+EOF
+
+  cat > "$TUNNEL_DAEMON" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.shed.tunnel</string>
+  <key>UserName</key><string>$TARGET_USER</string>
+  <key>WorkingDirectory</key><string>$APP_DIR</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$NODE_BIN</string>
+    <string>$APP_DIR/server/tunnel.js</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>$TARGET_HOME</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$DATA_DIR/tunnel.log</string>
+  <key>StandardErrorPath</key><string>$DATA_DIR/tunnel.err.log</string>
+</dict>
+</plist>
+EOF
+
+  chown root:wheel "$SERVER_DAEMON" "$TUNNEL_DAEMON"
+  chmod 644 "$SERVER_DAEMON" "$TUNNEL_DAEMON"
+  launchctl bootstrap system "$SERVER_DAEMON"
+  launchctl bootstrap system "$TUNNEL_DAEMON"
+
+  # Keep Mac Mini awake and auto-boot after power failure
+  pmset -a sleep 0 autorestart 1 womp 1
+
+  echo "Installed pre-login LaunchDaemons (dev.shed.server, dev.shed.tunnel) and enabled autorestart."
+  cmd_status
+}
+
+cmd_uninstall() {
+  need_root uninstall
+  launchctl bootout system "$SERVER_DAEMON" 2>/dev/null || true
+  launchctl bootout system "$TUNNEL_DAEMON" 2>/dev/null || true
+  rm -f "$SERVER_DAEMON" "$TUNNEL_DAEMON"
+  [ -f "$USER_SERVER_AGENT.disabled" ] && mv "$USER_SERVER_AGENT.disabled" "$USER_SERVER_AGENT"
+  [ -f "$USER_TUNNEL_AGENT.disabled" ] && mv "$USER_TUNNEL_AGENT.disabled" "$USER_TUNNEL_AGENT"
+  [ -f "$USER_SERVER_AGENT" ] && launchctl bootstrap "gui/$TARGET_UID" "$USER_SERVER_AGENT" 2>/dev/null || true
+  [ -f "$USER_TUNNEL_AGENT" ] && launchctl bootstrap "gui/$TARGET_UID" "$USER_TUNNEL_AGENT" 2>/dev/null || true
+  echo "Removed pre-login LaunchDaemons and restored user LaunchAgents."
+}
+
+cmd_auto_lock() {
+  mkdir -p "$TARGET_HOME/Library/LaunchAgents"
+  cat > "$LOCK_AGENT" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.shed.lock-screen</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>sleep 3; /usr/bin/pmset displaysleepnow</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+EOF
+  echo "Installed $LOCK_AGENT (puts display to sleep / locks screen 3s after Automatic Login)."
+}
+
+cmd_no_auto_lock() {
+  launchctl bootout "gui/$TARGET_UID" "$LOCK_AGENT" 2>/dev/null || true
+  rm -f "$LOCK_AGENT"
+  echo "Removed auto-lock LaunchAgent."
+}
+
+case "${1:-status}" in
+  status)       cmd_status ;;
+  install)      cmd_install ;;
+  uninstall)    cmd_uninstall ;;
+  auto-lock)    cmd_auto_lock ;;
+  no-auto-lock) cmd_no_auto_lock ;;
+  *)
+    echo "Usage: $0 {status|install|uninstall|auto-lock|no-auto-lock}" >&2
+    exit 2
+    ;;
+esac
