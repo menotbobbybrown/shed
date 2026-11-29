@@ -36,8 +36,8 @@ cmd_status() {
   echo "FileVault:    $(fdesetup status 2>/dev/null || echo unknown)"
   AUTOLOGIN="$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true)"
   echo "Auto-login:   ${AUTOLOGIN:-off}"
-  AUTORESTART="$(pmset -g 2>/dev/null | awk '/^\s*autorestart\s/ {print $2}' | head -n 1)"
-  SLEEP_VAL="$(pmset -g 2>/dev/null | awk '/^\s*sleep\s/ {print $2}' | head -n 1)"
+  AUTORESTART="$(pmset -g 2>/dev/null | awk '$1 == "autorestart" {print $2; exit}')"
+  SLEEP_VAL="$(pmset -g 2>/dev/null | awk '$1 == "sleep" {print $2; exit}')"
   echo "Power:        sleep=${SLEEP_VAL:-?}  autorestart=${AUTORESTART:-?}"
   if [ -f "$DATA_DIR/remote-status.json" ]; then
     "$NODE_BIN" -e '
