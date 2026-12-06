@@ -1,5 +1,6 @@
 import { renderMarkdown } from './markdown.js';
-const state = { sessions: [], tasks: [], comparisons: [], available: {}, health: {}, view: 'inbox', filter: 'all', selectedSession: null, selectedTask: null, selectedComparison: null, composerMode: 'single', runMode: 'build', compareHarnesses: new Set(), queueItems: [], previewTimer: null };
+import { cleanTextForSpeech, splitSpeechChunks, mergeTranscript, pickPreferredVoice, detectSpeechSupport, loadVoicePrefs, saveVoicePrefs } from './voice.js';
+const state = { sessions: [], tasks: [], comparisons: [], available: {}, health: {}, view: 'inbox', filter: 'all', selectedSession: null, selectedTask: null, selectedComparison: null, sessionMessages: [], composerMode: 'single', runMode: 'build', compareHarnesses: new Set(), queueItems: [], previewTimer: null };
 // Messages sent from Shed, shown in the conversation until the session's transcript records them.
 state.pending = [];
 state.v = {}; // last version of each polled resource
@@ -18,7 +19,7 @@ let loadedVersion = document.querySelector('meta[name="shed-version"]')?.content
 // The app's files are kept on the phone by the service worker (sw.js) so it opens without waiting for the tunnel.
 // When the Mac runs a newer Shed, every file is fetched fresh first, all of them, then stored together, then the page
 // reloads, so a reload never mixes old and new files.
-const SHELL_CACHE = 'shed-shell-v1', SHELL_FILES = ['/', '/app.js', '/markdown.js', '/styles.css', '/theme.css', '/logo.svg', '/manifest.webmanifest'];
+const SHELL_CACHE = 'shed-shell-v1', SHELL_FILES = ['/', '/app.js', '/markdown.js', '/voice.js', '/styles.css', '/theme.css', '/logo.svg', '/manifest.webmanifest'];
 async function reloadFresh() {
   try {
     if (window.caches) {
@@ -33,7 +34,7 @@ function noticeVersion(version) {
   if (!loadedVersion) { loadedVersion = version; return; }
   if (version === loadedVersion || updatePending) return;
   updatePending = true;
-  const typing = ['#phone-message-input', '#followup-prompt', '#prompt', '#terminal-prompt', '#phone-workspace'].some(sel => document.querySelector(sel)?.value?.trim());
+  const typing = ['#phone-message-input', '#followup-prompt', '#prompt', '#terminal-prompt', '#phone-workspace', '#voice-transcript'].some(sel => document.querySelector(sel)?.value?.trim()) || !$('#voice-overlay')?.classList.contains('hidden');
   if (!typing) return reloadFresh();
   document.getElementById('update-banner')?.classList.remove('hidden');
 }
@@ -86,7 +87,7 @@ async function showAuth() {
   } catch {}
 }
 function hideAuth() { $('#auth-screen').classList.add('hidden'); }
-function setView(view) { state.view = view; if (view === 'settings') { loadRemote(true); loadShareSettings(); prepareShareLink(); loadAutoClose(); loadAutoRoute(); loadBranchSetting(); loadWorktrees(); } $('#phone-message').classList.toggle('hidden', view !== 'inbox'); $$('.view').forEach(el => el.classList.toggle('hidden', el.id !== `view-${view}`)); $$('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === view)); $('#page-name').textContent = ({ inbox:'Command center', sessions:'Sessions', activity:'Activity', settings:'Settings' })[view]; const url = new URL(location.href); if (view === 'inbox') url.searchParams.delete('view'); else url.searchParams.set('view', view); history.replaceState(null, '', url); document.querySelector('.sidebar').classList.remove('open'); $('#mobile-scrim').classList.add('hidden'); render(); }
+function setView(view) { state.view = view; if (view === 'settings') { loadRemote(true); loadShareSettings(); prepareShareLink(); loadAutoClose(); loadAutoRoute(); loadBranchSetting(); loadWorktrees(); renderVoiceSettings(); } $('#phone-message').classList.toggle('hidden', view !== 'inbox'); $$('.view').forEach(el => el.classList.toggle('hidden', el.id !== `view-${view}`)); $$('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === view)); $('#page-name').textContent = ({ inbox:'Command center', sessions:'Sessions', activity:'Activity', settings:'Settings' })[view]; const url = new URL(location.href); if (view === 'inbox') url.searchParams.delete('view'); else url.searchParams.set('view', view); history.replaceState(null, '', url); document.querySelector('.sidebar').classList.remove('open'); $('#mobile-scrim').classList.add('hidden'); render(); }
 function hasHarnessSessions(name) { return state.sessions.some(s => s.harness === name); }
 function renderHarnesses() {
   const names = harnessNames;
@@ -360,10 +361,11 @@ function agentMessage(text) {
   const who = match?.[1].match(/^(\S+) session working on (.+?) \(/);
   return match ? { from:who ? `${who[1]} · ${who[2]}` : match[1], text:match[2] } : null;
 }
-function messageHtml(m, session) {
+function messageHtml(m, session, idx = -1) {
   const relayed = m.role === 'user' ? agentMessage(m.text) : null;
   if (relayed) return `<div class="message user relayed"><div class="message-label">↔ FROM ${escapeHtml(relayed.from.toUpperCase())} ${m.at ? '· ' + relative(m.at) : ''}</div><div class="message-body">${escapeHtml(relayed.text)}</div></div>`;
-  return `<div class="message ${escapeHtml(m.role)}"><div class="message-label">${m.role === 'user' ? 'YOU' : escapeHtml(session.harness.toUpperCase())} ${m.at ? '· ' + relative(m.at) : ''}</div>${m.role === 'user' ? `<div class="message-body">${escapeHtml(m.text)}</div>` : `<div class="message-body md">${renderMarkdown(m.text)}</div>${fileChips(m.text)}`}</div>`;
+  const speakBtn = m.role !== 'user' && idx >= 0 ? `<button class="msg-speak" type="button" data-speak-idx="${idx}" aria-label="Read reply aloud" title="Read reply aloud">🔊</button>` : '';
+  return `<div class="message ${escapeHtml(m.role)}"><div class="message-label"><span>${m.role === 'user' ? 'YOU' : escapeHtml(session.harness.toUpperCase())} ${m.at ? '· ' + relative(m.at) : ''}</span>${speakBtn}</div>${m.role === 'user' ? `<div class="message-body">${escapeHtml(m.text)}</div>` : `<div class="message-body md">${renderMarkdown(m.text)}</div>${fileChips(m.text)}`}</div>`;
 }
 // Who a session can be introduced to: other open Claude or Codex sessions (only those two can run `shed ask`).
 function talkTargets(session) {
@@ -1341,7 +1343,9 @@ async function openSession(id, silent = false) {
     state.selectedSession = session;
     state.selectedTask = null;
     state.selectedComparison = null;
+    state.sessionMessages = messages;
     $('#end-session').classList.toggle('hidden', !session.canEnd);
+    $('#drawer-voice-btn')?.classList.remove('hidden');
     $('#open-talk').classList.toggle('hidden', !talkTargets(session).length);
     $('#end-session').textContent = session.harness === 'codex' && !session.tty ? 'Stop Codex' : 'End session';
     const listed = state.sessions.find(s => s.id === session.id);
@@ -1355,7 +1359,8 @@ async function openSession(id, silent = false) {
     // Left alone while the picker is in use, so a refresh never closes it or undoes a pick in progress.
     if (permissions.dataset.line !== line && !permissions.querySelector('select:focus, select:disabled')) { permissions.innerHTML = line; permissions.dataset.line = line; }
     permissions.classList.toggle('hidden', !line);
-    const changed = setDrawerContent(`<header class="chat-head"><h2 class="drawer-title">${escapeHtml(projectName(session.cwd) || 'Untitled project')}</h2><p class="chat-topic" title="${escapeHtml(session.title)}">${escapeHtml(topicLine(session.title))}</p><div class="drawer-path">${escapeHtml(session.cwd || 'Unknown folder')} · updated ${relative(session.updatedAt)}</div>${sessionTalk(session)}</header>${messages.length ? messages.map(m => messageHtml(m, session)).join('') : '<div class="table-empty">No messages found in this session record.</div>'}${pendingMessages(session, messages)}`, !silent);
+    const changed = setDrawerContent(`<header class="chat-head"><h2 class="drawer-title">${escapeHtml(projectName(session.cwd) || 'Untitled project')}</h2><p class="chat-topic" title="${escapeHtml(session.title)}">${escapeHtml(topicLine(session.title))}</p><div class="drawer-path">${escapeHtml(session.cwd || 'Unknown folder')} · updated ${relative(session.updatedAt)}</div>${sessionTalk(session)}</header>${messages.length ? messages.map((m, idx) => messageHtml(m, session, idx)).join('') : '<div class="table-empty">No messages found in this session record.</div>'}${pendingMessages(session, messages)}`, !silent);
+    syncVoiceWithSession(session, messages);
     if (silent) { if (changed) content.scrollTop = state.pinBottom || stickToBottom ? content.scrollHeight : priorScroll; }
     else { state.pinBottom = true; content.scrollTop = content.scrollHeight; }
     $('#drawer-tabs').classList.toggle('hidden', !session.tty && !session.cwd);
@@ -1394,7 +1399,7 @@ async function openTask(id, silent = false) {
   } catch (error) { if (!silent) showFeedback(error.message); return; }
   renderTask(state.taskDetail.task, silent);
 }
-function renderTask(task, silent = false) { const id = task.id; $('#end-session').classList.add('hidden'); $('#open-talk').classList.add('hidden'); $('#followup-permissions').classList.add('hidden'); if (state.followTask === task.id && task.sessionId && state.sessions.some(s => s.id === task.sessionId)) { state.followTask = null; state.pinBottom = true; return openSession(task.sessionId); } if (!silent) { state.files = { key:'', list:[] }; if (task.cwd) fetchFiles(`/api/tasks/${encodeURIComponent(task.id)}`).then(() => openTask(task.id, true)); } state.selectedTask = id; state.selectedSession = null; state.selectedComparison = null; state.login = null; $('#detail-drawer').classList.remove('login-mode'); $('#drawer-harness').innerHTML = `${symbol(task.harness)} <span style="vertical-align:middle;margin-left:7px">TASK · ${escapeHtml(task.status.toUpperCase())}</span>`; const scroll = $('#drawer-content').scrollTop; const changed = setDrawerContent(`<h2 class="drawer-title">${escapeHtml(task.title)}</h2><div class="drawer-path">${escapeHtml(task.cwd)} · ${relative(task.createdAt)}</div><div class="message"><div class="message-label">ROUTING · ${escapeHtml((task.routeSource || 'local').toUpperCase())}</div><div class="message-body">${escapeHtml(task.routeReason)}${task.handoffFrom ? `\nHanded off from: ${escapeHtml(task.handoffFrom)}` : ''}${task.sessionId ? `\nSession: ${escapeHtml(task.sessionId)}` : ''}${task.waitingOn && task.status === 'running' ? `\nWaiting for your answer in its Terminal tab: ${escapeHtml(task.waitingOn)}` : ''}${task.tty ? `\nTerminal on the Mac: ${escapeHtml(task.tty.replace('/dev/', ''))}${task.permissions === 'skip' ? ' · permissions skipped' : task.permissions === 'default' ? ' · asks before using tools' : " · uses that terminal's own permissions"}` : ''}${task.routeFallbackReason ? `\n${escapeHtml(task.routeFallbackReason)}` : ''}</div></div><div class="message"><div class="message-label">MODEL · ${escapeHtml((task.modelSource || 'harness-default').toUpperCase())}</div><div class="message-body">${escapeHtml(task.model || (task.modelSource === 'session' ? 'Current session model' : 'Harness default'))} · ${escapeHtml(task.modelReason || '')}${task.modelFallbackReason ? `\n${escapeHtml(task.modelFallbackReason)}` : ''}</div></div><div class="message user"><div class="message-label">YOUR PROMPT</div><div class="message-body">${escapeHtml(task.prompt)}${(task.attachments || []).length ? `<ul class="attached-paths">${task.attachments.map(p => `<li title="${escapeHtml(p)}">📎 ${escapeHtml(p.split('/').pop())}<small>${escapeHtml(p)}</small></li>`).join('')}</ul>` : ''}</div></div><div class="message"><div class="message-label">${escapeHtml(task.harness.toUpperCase())} · ${escapeHtml(task.status.toUpperCase())}</div><div class="message-body md">${task.output ? renderMarkdown(task.output) : escapeHtml(task.status === 'running' ? 'Working on it…' : 'No output yet.')}</div>${fileChips(task.output)}</div>${task.error ? `<div class="message"><div class="message-label">DETAILS</div><div class="message-body">${escapeHtml(task.error)}</div></div>` : ''}${task.delivery !== 'queue' && ['running','cancelling'].includes(task.status) ? `<button class="pill" id="cancel-task" ${task.status === 'cancelling' ? 'disabled' : ''}>Cancel task</button>` : ''}${task.mode === 'plan' && task.status === 'completed' && task.sessionId ? `<button class="send-button" id="approve-plan" data-plan-session="${escapeHtml(task.sessionId)}" style="margin-left:8px">Approve &amp; execute plan ↗</button>` : ''}${task.sessionId ? `<button class="pill" id="open-task-session" style="margin-left:8px">Open session ↗</button>` : ''}`, !silent); if (!silent) $('#drawer-content').scrollTop = 0; else if (changed) $('#drawer-content').scrollTop = scroll; $('#drawer-tabs').classList.toggle('hidden', !task.tty); $('#drawer-tabs [data-pane=terminal]').classList.toggle('hidden', !task.tty); $('#drawer-tabs [data-pane=files]').classList.add('hidden'); if (!silent || !task.tty) showPane('conversation'); $('.drawer-composer').classList.add('hidden'); if (!silent) openDrawer(); }
+function renderTask(task, silent = false) { const id = task.id; $('#end-session').classList.add('hidden'); $('#drawer-voice-btn')?.classList.add('hidden'); $('#open-talk').classList.add('hidden'); $('#followup-permissions').classList.add('hidden'); if (state.followTask === task.id && task.sessionId && state.sessions.some(s => s.id === task.sessionId)) { state.followTask = null; state.pinBottom = true; return openSession(task.sessionId); } if (!silent) { state.files = { key:'', list:[] }; if (task.cwd) fetchFiles(`/api/tasks/${encodeURIComponent(task.id)}`).then(() => openTask(task.id, true)); } state.selectedTask = id; state.selectedSession = null; state.selectedComparison = null; state.login = null; $('#detail-drawer').classList.remove('login-mode'); $('#drawer-harness').innerHTML = `${symbol(task.harness)} <span style="vertical-align:middle;margin-left:7px">TASK · ${escapeHtml(task.status.toUpperCase())}</span>`; const scroll = $('#drawer-content').scrollTop; const changed = setDrawerContent(`<h2 class="drawer-title">${escapeHtml(task.title)}</h2><div class="drawer-path">${escapeHtml(task.cwd)} · ${relative(task.createdAt)}</div><div class="message"><div class="message-label">ROUTING · ${escapeHtml((task.routeSource || 'local').toUpperCase())}</div><div class="message-body">${escapeHtml(task.routeReason)}${task.handoffFrom ? `\nHanded off from: ${escapeHtml(task.handoffFrom)}` : ''}${task.sessionId ? `\nSession: ${escapeHtml(task.sessionId)}` : ''}${task.waitingOn && task.status === 'running' ? `\nWaiting for your answer in its Terminal tab: ${escapeHtml(task.waitingOn)}` : ''}${task.tty ? `\nTerminal on the Mac: ${escapeHtml(task.tty.replace('/dev/', ''))}${task.permissions === 'skip' ? ' · permissions skipped' : task.permissions === 'default' ? ' · asks before using tools' : " · uses that terminal's own permissions"}` : ''}${task.routeFallbackReason ? `\n${escapeHtml(task.routeFallbackReason)}` : ''}</div></div><div class="message"><div class="message-label">MODEL · ${escapeHtml((task.modelSource || 'harness-default').toUpperCase())}</div><div class="message-body">${escapeHtml(task.model || (task.modelSource === 'session' ? 'Current session model' : 'Harness default'))} · ${escapeHtml(task.modelReason || '')}${task.modelFallbackReason ? `\n${escapeHtml(task.modelFallbackReason)}` : ''}</div></div><div class="message user"><div class="message-label">YOUR PROMPT</div><div class="message-body">${escapeHtml(task.prompt)}${(task.attachments || []).length ? `<ul class="attached-paths">${task.attachments.map(p => `<li title="${escapeHtml(p)}">📎 ${escapeHtml(p.split('/').pop())}<small>${escapeHtml(p)}</small></li>`).join('')}</ul>` : ''}</div></div><div class="message"><div class="message-label">${escapeHtml(task.harness.toUpperCase())} · ${escapeHtml(task.status.toUpperCase())}</div><div class="message-body md">${task.output ? renderMarkdown(task.output) : escapeHtml(task.status === 'running' ? 'Working on it…' : 'No output yet.')}</div>${fileChips(task.output)}</div>${task.error ? `<div class="message"><div class="message-label">DETAILS</div><div class="message-body">${escapeHtml(task.error)}</div></div>` : ''}${task.delivery !== 'queue' && ['running','cancelling'].includes(task.status) ? `<button class="pill" id="cancel-task" ${task.status === 'cancelling' ? 'disabled' : ''}>Cancel task</button>` : ''}${task.mode === 'plan' && task.status === 'completed' && task.sessionId ? `<button class="send-button" id="approve-plan" data-plan-session="${escapeHtml(task.sessionId)}" style="margin-left:8px">Approve &amp; execute plan ↗</button>` : ''}${task.sessionId ? `<button class="pill" id="open-task-session" style="margin-left:8px">Open session ↗</button>` : ''}`, !silent); if (!silent) $('#drawer-content').scrollTop = 0; else if (changed) $('#drawer-content').scrollTop = scroll; $('#drawer-tabs').classList.toggle('hidden', !task.tty); $('#drawer-tabs [data-pane=terminal]').classList.toggle('hidden', !task.tty); $('#drawer-tabs [data-pane=files]').classList.add('hidden'); if (!silent || !task.tty) showPane('conversation'); $('.drawer-composer').classList.add('hidden'); if (!silent) openDrawer(); syncVoiceWithTask(task); }
 $('#auth-form').addEventListener('submit', async e => { e.preventDefault(); try { const code = pairCode || ($('#auth-pair-code')?.value || '').trim(); const result = await api('/api/auth', { method:'POST', body:JSON.stringify({ password:$('#auth-password').value, pairCode:code }) }); $('#auth-error').textContent = ''; $('#auth-password').value = ''; if ($('#auth-pair-code')) $('#auth-pair-code').value = ''; if (result.status === 'pending') return showWaiting(result.device?.name); await init(); } catch (error) { $('#auth-error').textContent = error.message; } });
 $('#show-password-setup').addEventListener('click', () => { $('#password-setup').classList.toggle('hidden'); $('#setup-password').focus(); });
 $('#password-setup').addEventListener('submit', async e => { e.preventDefault(); const password = $('#setup-password').value; if (password !== $('#setup-password-confirm').value) { $('#auth-error').textContent = 'Passwords do not match.'; return; } try { await api('/api/password/setup', { method:'POST', body:JSON.stringify({ password }) }); $('#auth-error').textContent = 'Password saved. Unlocking…'; await api('/api/auth', { method:'POST', body:JSON.stringify({ password }) }); $('#password-setup').reset(); await init(); } catch (error) { $('#auth-error').textContent = error.message; } });
@@ -1408,7 +1413,7 @@ $('#prompt').addEventListener('input', () => { clearTimeout(state.previewTimer);
 async function openLogin(name) {
   try {
     const { tty } = await api(`/api/harnesses/${name}/login`, { method:'POST' });
-    state.selectedSession = null; state.selectedTask = null; state.login = { harness:name, tty, ready:false }; $('#end-session').classList.add('hidden'); $('#open-talk').classList.add('hidden');
+    state.selectedSession = null; state.selectedTask = null; state.login = { harness:name, tty, ready:false }; $('#end-session').classList.add('hidden'); $('#drawer-voice-btn')?.classList.add('hidden'); $('#open-talk').classList.add('hidden');
     setView(state.view); // closes the phone sidebar
     $('#drawer-harness').innerHTML = `${symbol(name)} <span style="vertical-align:middle;margin-left:7px">${escapeHtml(harnessNames[name].toUpperCase())} · SIGN IN</span>`;
     $('#detail-drawer').classList.add('login-mode');
@@ -1823,7 +1828,7 @@ async function openComparison(id, silent = false) {
     const { comparison } = await api(`/api/comparisons/${encodeURIComponent(id)}`);
     if (silent && state.selectedComparison !== id) return;
     state.selectedComparison = id; state.selectedSession = null; state.selectedTask = null; state.login = null;
-    $('#end-session').classList.add('hidden'); $('#hide-session').classList.add('hidden'); $('#open-talk').classList.add('hidden');
+    $('#end-session').classList.add('hidden'); $('#drawer-voice-btn')?.classList.add('hidden'); $('#hide-session').classList.add('hidden'); $('#open-talk').classList.add('hidden');
     $('#followup-permissions').classList.add('hidden'); $('#drawer-tabs').classList.add('hidden'); $('.drawer-composer').classList.add('hidden');
     $('#detail-drawer').classList.remove('login-mode');
     showPane('conversation');
@@ -1904,6 +1909,550 @@ $('#expand-drawer').addEventListener('click', () => setDrawerExpanded(!$('#detai
 $('#close-drawer').addEventListener('click', closeDrawer); $('#drawer-backdrop').addEventListener('click', closeDrawer);
 $('#menu-button').addEventListener('click', () => { $('.sidebar').classList.add('open'); $('#mobile-scrim').classList.remove('hidden'); });
 $('#mobile-scrim').addEventListener('click', () => { $('.sidebar').classList.remove('open'); $('#mobile-scrim').classList.add('hidden'); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); if ((e.metaKey || e.ctrlKey) && ['1','2','3'].includes(e.key)) { e.preventDefault(); setView(({1:'inbox',2:'sessions',3:'activity'})[e.key]); } });
+// Voice mode: hands-free conversation overlay, inline composer dictation, and read-aloud for replies.
+const speechSupport = detectSpeechSupport(window);
+const voice = {
+  prefs: loadVoicePrefs(),
+  open: false,
+  mode: '', // '' | 'overlay' | 'new' | 'followup' | 'phone'
+  recognition: null,
+  listening: false,
+  baseText: '',
+  finalText: '',
+  interimText: '',
+  silenceTimer: null,
+  speaking: false,
+  speakGen: 0,
+  speakBtn: null,
+  speechUnlocked: false,
+  sessionId: null,
+  awaitingReply: false,
+  latestReplyText: '',
+  lastSpokenByKey: new Map(),
+};
+const dictateTargets = { new:'#prompt', followup:'#followup-prompt', phone:'#phone-message-input' };
+
+function unlockSpeech() {
+  if (voice.speechUnlocked || !speechSupport.synthesis) return;
+  try {
+    const u = new SpeechSynthesisUtterance('');
+    u.volume = 0;
+    window.speechSynthesis.speak(u);
+    voice.speechUnlocked = true;
+  } catch { /* ignore */ }
+}
+
+function stopSpeaking() {
+  voice.speakGen++;
+  voice.speaking = false;
+  if (speechSupport.synthesis) {
+    try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
+  }
+  if (voice.speakBtn) {
+    voice.speakBtn.classList.remove('speaking');
+    voice.speakBtn.textContent = '🔊';
+    voice.speakBtn.setAttribute('aria-label', 'Read reply aloud');
+    voice.speakBtn = null;
+  }
+  $('#voice-stop-speak')?.classList.add('hidden');
+  $('#voice-replay')?.classList.remove('hidden');
+  if (voice.open && !voice.listening) updateVoiceUi();
+}
+
+function speakText(rawText, { button = null, onEnd = null } = {}) {
+  if (!speechSupport.synthesis) {
+    showFeedback('This browser does not support text-to-speech.');
+    return false;
+  }
+  const spoken = cleanTextForSpeech(rawText);
+  if (!spoken) return false;
+  stopSpeaking();
+  const gen = ++voice.speakGen;
+  const chunks = splitSpeechChunks(spoken, 200);
+  if (!chunks.length) return false;
+  const voices = window.speechSynthesis.getVoices?.() || [];
+  const chosen = pickPreferredVoice(voices, voice.prefs.lang || navigator.language || 'en-US', voice.prefs.voiceURI);
+
+  voice.speaking = true;
+  voice.speakBtn = button;
+  if (button) {
+    button.classList.add('speaking');
+    button.textContent = '⏹';
+    button.setAttribute('aria-label', 'Stop reading');
+  }
+  $('#voice-stop-speak')?.classList.remove('hidden');
+  $('#voice-replay')?.classList.add('hidden');
+  if (voice.open) updateVoiceUi();
+
+  const speakChunk = index => {
+    if (gen !== voice.speakGen) return;
+    if (index >= chunks.length) {
+      voice.speaking = false;
+      if (voice.speakBtn) {
+        voice.speakBtn.classList.remove('speaking');
+        voice.speakBtn.textContent = '🔊';
+        voice.speakBtn.setAttribute('aria-label', 'Read reply aloud');
+        voice.speakBtn = null;
+      }
+      $('#voice-stop-speak')?.classList.add('hidden');
+      $('#voice-replay')?.classList.remove('hidden');
+      if (voice.open) updateVoiceUi();
+      onEnd?.();
+      return;
+    }
+    const utter = new SpeechSynthesisUtterance(chunks[index]);
+    if (chosen) utter.voice = chosen;
+    utter.lang = voice.prefs.lang || chosen?.lang || navigator.language || 'en-US';
+    utter.rate = voice.prefs.rate || 1.05;
+    utter.onend = () => speakChunk(index + 1);
+    utter.onerror = () => {
+      if (gen !== voice.speakGen) return;
+      stopSpeaking();
+    };
+    try { window.speechSynthesis.speak(utter); } catch { stopSpeaking(); }
+  };
+  speakChunk(0);
+  return true;
+}
+
+function clearVoiceSilenceTimer() {
+  if (voice.silenceTimer) { clearTimeout(voice.silenceTimer); voice.silenceTimer = null; }
+}
+
+function setMicButtonsState(activeMode = '') {
+  $$('[data-voice-dictate]').forEach(btn => {
+    const on = Boolean(activeMode && btn.dataset.voiceDictate === activeMode);
+    btn.classList.toggle('recording', on);
+    btn.setAttribute('aria-pressed', String(on));
+  });
+}
+
+function stopListening({ keepText = true } = {}) {
+  clearVoiceSilenceTimer();
+  const rec = voice.recognition;
+  voice.recognition = null;
+  voice.listening = false;
+  const prevMode = voice.mode;
+  voice.mode = '';
+  setMicButtonsState('');
+  if (rec) {
+    rec.onresult = rec.onerror = rec.onend = null;
+    try { rec.stop(); } catch { /* ignore */ }
+  }
+  if (!keepText && prevMode === 'overlay') {
+    const box = $('#voice-transcript');
+    if (box) box.value = '';
+  }
+  voice.finalText = '';
+  voice.interimText = '';
+  if (voice.open) updateVoiceUi();
+}
+
+function voiceTargetBox(mode) {
+  if (mode === 'overlay') return $('#voice-transcript');
+  return dictateTargets[mode] ? $(dictateTargets[mode]) : null;
+}
+
+function startListening(mode) {
+  unlockSpeech();
+  if (!speechSupport.recognition) {
+    const hint = !speechSupport.secureContext
+      ? 'Voice input requires HTTPS. Open Shed via your Tailscale or Cloudflare link.'
+      : 'Speech recognition is not supported in this browser. Try Safari on iOS/Mac or Chrome.';
+    showFeedback(hint);
+    if (voice.open) $('#voice-hint').textContent = hint;
+    return false;
+  }
+  if (voice.speaking) stopSpeaking();
+  if (voice.listening) stopListening();
+
+  const box = voiceTargetBox(mode);
+  if (!box) return false;
+  voice.mode = mode;
+  voice.baseText = box.value || '';
+  voice.finalText = '';
+  voice.interimText = '';
+
+  const rec = new speechSupport.RecognitionCtor();
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  rec.lang = voice.prefs.lang || navigator.language || 'en-US';
+  rec.interimResults = true;
+  rec.maxAlternatives = 1;
+  rec.continuous = !isIOS;
+
+  rec.onstart = () => {
+    if (voice.recognition !== rec) return;
+    voice.listening = true;
+    setMicButtonsState(mode === 'overlay' ? '' : mode);
+    if (voice.open) updateVoiceUi();
+  };
+
+  rec.onresult = event => {
+    if (voice.recognition !== rec) return;
+    let finalChunk = '', interimChunk = '';
+    for (let i = 0; i < event.results.length; i++) {
+      const r = event.results[i];
+      const text = r[0]?.transcript || '';
+      if (r.isFinal) finalChunk += `${text} `;
+      else interimChunk += text;
+    }
+    voice.finalText = finalChunk.trim();
+    voice.interimText = interimChunk.trim();
+    const combined = mergeTranscript(voice.baseText, voice.finalText, voice.interimText);
+    box.value = combined;
+    box.dispatchEvent(new Event('input', { bubbles:true }));
+
+    if (mode === 'overlay' && voice.prefs.autoSend) {
+      clearVoiceSilenceTimer();
+      if (combined.trim() && !voice.interimText) {
+        voice.silenceTimer = setTimeout(() => {
+          if (voice.open && voice.listening && voice.mode === 'overlay') sendVoiceTranscript();
+        }, 1700);
+      }
+    }
+  };
+
+  rec.onerror = event => {
+    if (voice.recognition !== rec) return;
+    const code = event?.error || 'unknown';
+    if (code === 'no-speech' || code === 'aborted') return;
+    const msg = code === 'not-allowed' || code === 'service-not-allowed'
+      ? 'Microphone access was blocked. Allow microphone permission for Shed in your browser settings.'
+      : code === 'audio-capture' ? 'No microphone was found on this device.'
+      : code === 'network' ? 'Speech recognition could not reach the recognition service.'
+      : `Voice input stopped (${code}).`;
+    showFeedback(msg);
+    if (voice.open) $('#voice-hint').textContent = msg;
+    stopListening();
+  };
+
+  rec.onend = () => {
+    if (voice.recognition !== rec) return;
+    const hadFinal = Boolean(mergeTranscript(voice.baseText, voice.finalText, voice.interimText).trim());
+    const wasOverlay = mode === 'overlay';
+    stopListening();
+    if (wasOverlay && voice.open && voice.prefs.autoSend && hadFinal && !voice.awaitingReply) {
+      sendVoiceTranscript();
+    }
+  };
+
+  voice.recognition = rec;
+  try {
+    rec.start();
+    voice.listening = true;
+    setMicButtonsState(mode === 'overlay' ? '' : mode);
+    if (voice.open) updateVoiceUi();
+    return true;
+  } catch (error) {
+    stopListening();
+    showFeedback(error.message || 'Could not start microphone.');
+    return false;
+  }
+}
+
+function voiceCurrentSession() {
+  if (!voice.sessionId) return null;
+  if (state.selectedSession?.id === voice.sessionId) return state.selectedSession;
+  return state.sessions.find(s => s.id === voice.sessionId) || null;
+}
+
+function syncVoiceToggleButtons() {
+  const map = [
+    ['#voice-toggle-autosend', voice.prefs.autoSend],
+    ['#voice-toggle-autospeak', voice.prefs.autoSpeak],
+    ['#voice-toggle-handsfree', voice.prefs.handsFree],
+  ];
+  for (const [sel, val] of map) {
+    const btn = $(sel);
+    if (!btn) continue;
+    btn.classList.toggle('active', Boolean(val));
+    btn.setAttribute('aria-pressed', String(Boolean(val)));
+  }
+}
+
+function updateVoiceUi() {
+  if (!voice.open) return;
+  const session = voiceCurrentSession();
+  const kicker = $('#voice-target-kicker'), title = $('#voice-target-title');
+  if (session) {
+    kicker.textContent = `${(harnessNames[session.harness] || session.harness).toUpperCase()} · VOICE MODE`;
+    title.textContent = projectName(session.cwd) || topicLine(session.title, 48);
+  } else {
+    const h = $('#harness-select')?.value || 'auto';
+    kicker.textContent = `NEW SESSION · ${h === 'auto' ? 'LAYA CHOOSES' : (harnessNames[h] || h).toUpperCase()}`;
+    title.textContent = 'Start a new conversation';
+  }
+
+  const orb = $('#voice-orb'), status = $('#voice-status'), hint = $('#voice-hint');
+  const isAsking = session?.liveState === 'asking';
+  const isWorking = session?.liveState === 'working' || (voice.awaitingReply && !voice.speaking);
+  $('#voice-open-terminal')?.classList.toggle('hidden', !isAsking || !session?.tty);
+
+  let orbState = 'idle', label = 'Tap the microphone to speak', sub = voice.prefs.autoSend ? 'Speak naturally — Shed sends automatically when you pause.' : 'Tap the orb to start, and tap again or Send when finished.';
+  if (voice.listening) {
+    orbState = 'listening';
+    label = 'Listening…';
+    sub = voice.prefs.autoSend ? 'Pause briefly to send, or tap the orb to send now.' : 'Tap the orb when you finish speaking.';
+  } else if (voice.speaking) {
+    orbState = 'speaking';
+    label = 'Speaking reply…';
+    sub = 'Tap the orb to interrupt and speak.';
+  } else if (isAsking) {
+    orbState = 'asking';
+    label = `${harnessNames[session.harness] || 'Agent'} needs your OK`;
+    sub = 'Open the Terminal tab to answer the approval prompt.';
+  } else if (isWorking) {
+    orbState = 'thinking';
+    label = `${session ? (harnessNames[session.harness] || session.harness) : 'Agent'} is working…`;
+    sub = voice.prefs.autoSpeak ? 'I will read the reply aloud as soon as it is ready.' : 'Reply will appear here once ready.';
+  }
+  orb.dataset.state = orbState;
+  orb.setAttribute('aria-label', voice.listening ? 'Stop listening' : voice.speaking ? 'Interrupt and listen' : 'Start listening');
+  status.textContent = label;
+  hint.textContent = sub;
+  syncVoiceToggleButtons();
+}
+
+function showVoiceReply(label, text) {
+  voice.latestReplyText = text || '';
+  const card = $('#voice-reply-card');
+  if (!card) return;
+  if (!text) { card.classList.add('hidden'); return; }
+  $('#voice-reply-label').textContent = label;
+  const cleaned = cleanTextForSpeech(text, { maxChars: 420 }) || text.slice(0, 420);
+  $('#voice-reply-body').textContent = cleaned;
+  card.classList.remove('hidden');
+}
+
+function finishReplySpeakAndMaybeListen() {
+  if (voice.open && voice.prefs.handsFree && !voice.listening) {
+    setTimeout(() => {
+      if (voice.open && voice.prefs.handsFree && !voice.listening && !voice.speaking) startListening('overlay');
+    }, 350);
+  }
+}
+
+function syncVoiceWithSession(session, messages) {
+  if (!voice.open) return;
+  // If Voice Mode started a new session, attach once that session opens.
+  if (!voice.sessionId && voice.awaitingReply) voice.sessionId = session.id;
+  if (voice.sessionId !== session.id) return;
+
+  const assistantMsgs = (messages || []).filter(m => m.role !== 'user' && m.text?.trim());
+  const latest = assistantMsgs[assistantMsgs.length - 1];
+  if (latest) {
+    const key = session.id;
+    const fp = fingerprint(`${assistantMsgs.length}:${latest.text}`);
+    showVoiceReply(`${(harnessNames[session.harness] || session.harness).toUpperCase()} · LATEST REPLY`, latest.text);
+    const seen = voice.lastSpokenByKey.get(key);
+    if (seen !== fp && session.liveState !== 'working') {
+      voice.lastSpokenByKey.set(key, fp);
+      if (voice.awaitingReply) {
+        voice.awaitingReply = false;
+        if (voice.prefs.autoSpeak && speechSupport.synthesis && !voice.listening) {
+          speakText(latest.text, { onEnd: finishReplySpeakAndMaybeListen });
+        }
+      }
+    }
+  }
+  updateVoiceUi();
+}
+
+function syncVoiceWithTask(task) {
+  if (!voice.open || !voice.awaitingReply) return;
+  if (task.status === 'completed' && task.output?.trim()) {
+    const key = `task:${task.id}`;
+    const fp = fingerprint(task.output);
+    showVoiceReply(`${(harnessNames[task.harness] || task.harness).toUpperCase()} · REPLY`, task.output);
+    if (voice.lastSpokenByKey.get(key) !== fp) {
+      voice.lastSpokenByKey.set(key, fp);
+      voice.awaitingReply = false;
+      if (voice.prefs.autoSpeak && speechSupport.synthesis && !voice.listening) {
+        speakText(task.output, { onEnd: finishReplySpeakAndMaybeListen });
+      }
+    }
+  } else if (task.status === 'failed') {
+    voice.awaitingReply = false;
+    if (task.error) showVoiceReply('TASK FAILED', task.error);
+  }
+  updateVoiceUi();
+}
+
+async function sendVoiceTranscript() {
+  clearVoiceSilenceTimer();
+  const box = $('#voice-transcript');
+  const text = (box?.value || '').trim();
+  if (voice.listening) stopListening();
+  if (!text) return;
+
+  const sendBtn = $('#voice-send');
+  if (sendBtn) sendBtn.disabled = true;
+  voice.awaitingReply = true;
+  updateVoiceUi();
+
+  try {
+    let ok = false;
+    if (voice.sessionId) {
+      ok = await sendTask(text, { sessionId: voice.sessionId, followup: 'stay' });
+    } else {
+      const mobile = matchMedia('(max-width: 700px)').matches;
+      if (mobile) {
+        $('#harness-select').value = $('#phone-harness').value;
+        renderModelChoices();
+        $('#model-select').value = $('#phone-model').value;
+        $('#skip-permissions').checked = $('#phone-perms').value === 'skip';
+        const project = $('#phone-project').value;
+        $('#project-select').value = project === '__new__' ? '' : project;
+      }
+      ok = await sendTask(text, { phone: mobile });
+    }
+    if (ok) {
+      box.value = '';
+    } else {
+      voice.awaitingReply = false;
+    }
+  } catch (error) {
+    voice.awaitingReply = false;
+    showFeedback(error.message);
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
+    updateVoiceUi();
+  }
+}
+
+function openVoiceMode({ session = null } = {}) {
+  unlockSpeech();
+  stopListening();
+  stopSpeaking();
+  const targetSession = session || (state.selectedSession && !$('#detail-drawer').classList.contains('hidden') ? state.selectedSession : null);
+  voice.open = true;
+  voice.sessionId = targetSession?.id || null;
+  voice.awaitingReply = false;
+  $('#voice-transcript').value = '';
+
+  if (targetSession) {
+    const assistantMsgs = (state.sessionMessages || []).filter(m => m.role !== 'user' && m.text?.trim());
+    const latest = assistantMsgs[assistantMsgs.length - 1];
+    if (latest) {
+      voice.lastSpokenByKey.set(targetSession.id, fingerprint(`${assistantMsgs.length}:${latest.text}`));
+      showVoiceReply(`${(harnessNames[targetSession.harness] || targetSession.harness).toUpperCase()} · LATEST REPLY`, latest.text);
+    } else {
+      showVoiceReply('', '');
+    }
+  } else {
+    showVoiceReply('', '');
+  }
+
+  $('#voice-overlay').classList.remove('hidden');
+  updateVoiceUi();
+  if (speechSupport.recognition) startListening('overlay');
+}
+
+function closeVoiceMode() {
+  stopListening();
+  stopSpeaking();
+  voice.open = false;
+  voice.awaitingReply = false;
+  $('#voice-overlay')?.classList.add('hidden');
+}
+
+function populateVoiceSelect() {
+  const select = $('#voice-select');
+  if (!select) return;
+  const voices = speechSupport.synthesis ? (window.speechSynthesis.getVoices?.() || []) : [];
+  const current = voice.prefs.voiceURI || '';
+  const sorted = [...voices].sort((a, b) => String(a.lang).localeCompare(String(b.lang)) || String(a.name).localeCompare(String(b.name)));
+  select.innerHTML = '<option value="">Automatic (best available)</option>' + sorted.map(v => `<option value="${escapeHtml(v.voiceURI)}">${escapeHtml(`${v.name} (${v.lang})`)}</option>`).join('');
+  select.value = sorted.some(v => v.voiceURI === current) ? current : '';
+}
+
+function renderVoiceSettings() {
+  const note = $('#voice-support-note');
+  if (note) {
+    if (!speechSupport.secureContext) note.textContent = 'Microphone requires HTTPS. Open Shed through your Tailscale or Cloudflare link.';
+    else if (speechSupport.recognition && speechSupport.synthesis) note.textContent = 'Ready on this device — microphone dictation and spoken replies are supported.';
+    else if (speechSupport.synthesis) note.textContent = 'Spoken replies are ready. Speech recognition is not supported by this browser (try Safari or Chrome).';
+    else note.textContent = 'Speech APIs are unavailable in this browser.';
+  }
+  populateVoiceSelect();
+  if ($('#voice-lang')) $('#voice-lang').value = voice.prefs.lang || '';
+  if ($('#voice-rate')) $('#voice-rate').value = String(voice.prefs.rate || 1.05);
+  if ($('#voice-autosend')) $('#voice-autosend').checked = Boolean(voice.prefs.autoSend);
+  if ($('#voice-autospeak')) $('#voice-autospeak').checked = Boolean(voice.prefs.autoSpeak);
+  if ($('#voice-handsfree')) $('#voice-handsfree').checked = Boolean(voice.prefs.handsFree);
+}
+
+function updateVoicePref(patch) {
+  voice.prefs = saveVoicePrefs({ ...voice.prefs, ...patch });
+  syncVoiceToggleButtons();
+  renderVoiceSettings();
+  if (voice.open) updateVoiceUi();
+}
+
+if (speechSupport.synthesis) {
+  try { window.speechSynthesis.addEventListener?.('voiceschanged', populateVoiceSelect); } catch { /* ignore */ }
+}
+
+$('#voice-mode-btn')?.addEventListener('click', () => openVoiceMode());
+$('#drawer-voice-btn')?.addEventListener('click', () => openVoiceMode({ session: state.selectedSession }));
+$('#voice-open-settings')?.addEventListener('click', () => openVoiceMode());
+$('#voice-close')?.addEventListener('click', closeVoiceMode);
+$('#voice-overlay')?.addEventListener('click', e => { if (e.target === e.currentTarget) closeVoiceMode(); });
+$('#voice-orb')?.addEventListener('click', () => {
+  unlockSpeech();
+  if (voice.speaking) { stopSpeaking(); startListening('overlay'); return; }
+  if (voice.listening) {
+    const hasText = Boolean($('#voice-transcript')?.value.trim());
+    stopListening();
+    if (hasText) sendVoiceTranscript();
+    return;
+  }
+  startListening('overlay');
+});
+$('#voice-clear')?.addEventListener('click', () => { clearVoiceSilenceTimer(); $('#voice-transcript').value = ''; voice.baseText = ''; voice.finalText = ''; voice.interimText = ''; });
+$('#voice-send')?.addEventListener('click', sendVoiceTranscript);
+$('#voice-transcript')?.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendVoiceTranscript(); } });
+$('#voice-replay')?.addEventListener('click', () => { unlockSpeech(); if (voice.latestReplyText) speakText(voice.latestReplyText); });
+$('#voice-stop-speak')?.addEventListener('click', stopSpeaking);
+$('#voice-open-terminal')?.addEventListener('click', () => {
+  const sid = voice.sessionId;
+  closeVoiceMode();
+  if (sid && state.selectedSession?.id === sid) { openDrawer(); showPane('terminal'); }
+  else if (sid) openSession(sid).then(() => showPane('terminal'));
+});
+$('#voice-toggle-autosend')?.addEventListener('click', () => updateVoicePref({ autoSend: !voice.prefs.autoSend }));
+$('#voice-toggle-autospeak')?.addEventListener('click', () => updateVoicePref({ autoSpeak: !voice.prefs.autoSpeak }));
+$('#voice-toggle-handsfree')?.addEventListener('click', () => updateVoicePref({ handsFree: !voice.prefs.handsFree }));
+
+$('#voice-lang')?.addEventListener('change', e => updateVoicePref({ lang: e.target.value }));
+$('#voice-select')?.addEventListener('change', e => updateVoicePref({ voiceURI: e.target.value }));
+$('#voice-rate')?.addEventListener('change', e => updateVoicePref({ rate: Number(e.target.value) }));
+$('#voice-autosend')?.addEventListener('change', e => updateVoicePref({ autoSend: e.target.checked }));
+$('#voice-autospeak')?.addEventListener('change', e => updateVoicePref({ autoSpeak: e.target.checked }));
+$('#voice-handsfree')?.addEventListener('change', e => updateVoicePref({ handsFree: e.target.checked }));
+$('#voice-test-btn')?.addEventListener('click', () => {
+  unlockSpeech();
+  speakText('Shed voice mode is ready. Tap the microphone whenever you want to talk to your agents.');
+});
+
+// Inline dictation buttons in composers + per-message Read Aloud buttons.
+document.addEventListener('click', e => {
+  const dictateBtn = e.target.closest('[data-voice-dictate]');
+  if (dictateBtn) {
+    const mode = dictateBtn.dataset.voiceDictate;
+    if (voice.listening && voice.mode === mode) stopListening();
+    else startListening(mode);
+    return;
+  }
+  const speakBtn = e.target.closest('[data-speak-idx]');
+  if (speakBtn) {
+    unlockSpeech();
+    if (voice.speaking && voice.speakBtn === speakBtn) { stopSpeaking(); return; }
+    const msg = state.sessionMessages?.[Number(speakBtn.dataset.speakIdx)];
+    if (msg?.text) speakText(msg.text, { button: speakBtn });
+  }
+});
+
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { if (voice.open) closeVoiceMode(); else closeDrawer(); } if ((e.metaKey || e.ctrlKey) && ['1','2','3'].includes(e.key)) { e.preventDefault(); setView(({1:'inbox',2:'sessions',3:'activity'})[e.key]); } });
 function updateClock() { $('#clock').textContent = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}); }
 updateClock(); setInterval(updateClock, 30000); setInterval(() => { if ($('#auth-screen').classList.contains('hidden')) refresh(); }, 5000); setInterval(() => { if ($('#auth-screen').classList.contains('hidden')) refreshHarnessHealth(); }, 30000); init();

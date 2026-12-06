@@ -567,7 +567,7 @@ const SECURITY_HEADERS = {
   'X-Frame-Options':'DENY',
   'Referrer-Policy':'no-referrer',
   'X-Content-Type-Options':'nosniff',
-  'Permissions-Policy':'camera=(), microphone=(), geolocation=()',
+  'Permissions-Policy':'camera=(), microphone=(self), geolocation=()',
   'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
 };
 // Polled data carries a short version tag. When the page already has that version, the reply is just {"same":true},
